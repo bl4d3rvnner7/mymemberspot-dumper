@@ -21,5 +21,6 @@
   "download_chapters": [],
   "download_lessons": [],
   "download_lesson_ids": [],
+  "retry_access_denied": false,
   "debug": false
 }
