@@ -176,6 +176,12 @@ class MemberspotDumper:
         self.chapter_limit = self.config.get("chapter_limit", 50)
         self.download_until_limit = self.config.get("download_until_limit", True)
         
+        self.rate_limit = self.config.get("rate_limit", "")
+        self.resume_downloads = self.config.get("resume_downloads", True)
+        self.download_chapters = set(self.config.get("download_chapters", []) or [])
+        self.download_lessons = set(self.config.get("download_lessons", []) or [])
+        self.download_lesson_ids = set(self.config.get("download_lesson_ids", []) or [])
+
         self.max_retries = self.config.get("max_retries", 3)
         self.retry_delay = self.config.get("retry_delay", 5)
         
@@ -688,7 +694,10 @@ class MemberspotDumper:
             self.debug_print(f"        [!] yt-dlp not found", Colors.RED)
             return False
 
-        temp_output = output_path.parent / f".tmp_{uuid.uuid4().hex}.mp4"
+        if self.resume_downloads:
+            temp_output = output_path.parent / f".tmp_{output_path.stem}.mp4.part"
+        else:
+            temp_output = output_path.parent / f".tmp_{uuid.uuid4().hex}.mp4"
 
         cmd = [
             ytdlp,
@@ -699,9 +708,14 @@ class MemberspotDumper:
             '--retries', str(self.config.get("ytdlp_retries", 10)),
             '--fragment-retries', str(self.config.get("ytdlp_fragment_retries", 10)),
             '--skip-unavailable-fragments',
+            '--continue',
             '--downloader', 'ffmpeg',
             '--concurrent-fragments', '5',
             '--geo-bypass',
+        ]
+        if self.rate_limit:
+            cmd += ['--limit-rate', str(self.rate_limit)]
+        cmd += [
             '--quiet',
             '--no-progress',
             '--hls-use-mpegts',
@@ -765,10 +779,13 @@ class MemberspotDumper:
 
         finally:
             if temp_output.exists():
-                try:
-                    temp_output.unlink()
-                except:
+                if self.resume_downloads and temp_output.name.endswith('.part'):
                     pass
+                else:
+                    try:
+                        temp_output.unlink()
+                    except:
+                        pass
 
     def download_video_with_retry(self, video_info: Dict, output_path: Path, lesson_num: int, lesson_name: str):
         """Download video with retry mechanism and stealth yt-dlp command"""
@@ -778,6 +795,11 @@ class MemberspotDumper:
                 time.sleep(self.retry_delay)
                 if attempt == 2: 
                     color_print(f"        [*] Attempting to refresh authentication...", Colors.YELLOW)
+                    # TODO: re-fetch HTML to get a fresh HLS token
+                    # if hasattr(self, '_current_html') and self._current_html:
+                    #     fresh = self.extract_hls_from_html(self._current_html)
+                    #     if fresh:
+                    #         video_info['hlsSrc'] = fresh
             
             if self.download_video(video_info, output_path, lesson_num, lesson_name):
                 return True
@@ -799,7 +821,10 @@ class MemberspotDumper:
                 debug=self.debug
             )
 
-            temp_output = output_path.parent / f".tmp_{uuid.uuid4().hex}.mp4"
+            if self.resume_downloads:
+                temp_output = output_path.parent / f".tmp_{output_path.stem}.mp4.part"
+            else:
+                temp_output = output_path.parent / f".tmp_{uuid.uuid4().hex}.mp4"
 
             cmd = [
                 ytdlp,
@@ -808,8 +833,13 @@ class MemberspotDumper:
                 '--retries', str(self.config.get("ytdlp_retries", 10)),
                 '--fragment-retries', str(self.config.get("ytdlp_fragment_retries", 10)),
                 '--skip-unavailable-fragments',
+                '--continue',
                 '--concurrent-fragments', '5',
                 '--geo-bypass',
+            ]
+            if self.rate_limit:
+                cmd += ['--limit-rate', str(self.rate_limit)]
+            cmd += [
                 '--quiet',
                 '--no-progress',
                 '--hls-use-mpegts',
@@ -839,18 +869,23 @@ class MemberspotDumper:
 
             finally:
                 if temp_output.exists():
-                    try:
-                        temp_output.unlink()
-                    except:
+                    if self.resume_downloads and temp_output.name.endswith('.part'):
                         pass
+                    else:
+                        try:
+                            temp_output.unlink()
+                        except:
+                            pass
 
         color_print(f"        [*] External video (generic)", Colors.CYAN)
 
         cmd = [
             ytdlp,
             '-o', str(output_path),
-            url
         ]
+        if self.rate_limit:
+            cmd += ['--limit-rate', str(self.rate_limit)]
+        cmd += [url]
 
         result = subprocess.run(cmd)
 
@@ -886,13 +921,22 @@ class MemberspotDumper:
                 except:
                     pass
                 
-                response = requests.get(url, headers=file_headers, stream=True, timeout=30)
-                
-                if response.status_code == 200:
+                existing_size = 0
+                if self.resume_downloads and output_path.exists():
+                    existing_size = output_path.stat().st_size
+
+                req_headers = dict(file_headers)
+                if existing_size > 0:
+                    req_headers['Range'] = f'bytes={existing_size}-'
+
+                response = requests.get(url, headers=req_headers, stream=True, timeout=30)
+
+                if response.status_code in (200, 206):
                     output_path.parent.mkdir(parents=True, exist_ok=True)
-                    
                     total_size = int(response.headers.get('content-length', 0))
-                    
+                    if response.status_code == 206:
+                        total_size += existing_size
+
                     if output_path.name == 'unknown.bin' or output_path.suffix == '.bin':
                         import urllib.parse
                         url_path = urllib.parse.urlparse(url).path
@@ -902,10 +946,13 @@ class MemberspotDumper:
                                 new_path = output_path.parent / filename_from_url
                                 if not new_path.exists():
                                     output_path = new_path
-                    
-                    with open(output_path, 'wb') as f:
+
+                    mode = 'ab' if existing_size > 0 and response.status_code == 206 else 'wb'
+                    with open(output_path, mode) as f:
                         if total_size > 0:
-                            with tqdm(total=total_size, unit='B', unit_scale=True, desc=f"            Downloading {output_path.name}", leave=False) as pbar:
+                            with tqdm(total=total_size, initial=existing_size if mode == 'ab' else 0,
+                                      unit='B', unit_scale=True,
+                                      desc=f"            Downloading {output_path.name}", leave=False) as pbar:
                                 for chunk in response.iter_content(chunk_size=8192):
                                     if chunk:
                                         f.write(chunk)
@@ -914,7 +961,7 @@ class MemberspotDumper:
                             for chunk in response.iter_content(chunk_size=8192):
                                 if chunk:
                                     f.write(chunk)
-                    
+
                     if output_path.exists() and output_path.stat().st_size > 0:
                         size_mb = output_path.stat().st_size / (1024 * 1024)
                         color_print(f"        [+] Downloaded: {output_path.name} ({size_mb:.2f} MB)", Colors.GREEN)
@@ -1508,6 +1555,9 @@ If you found this tool useful, please consider starring the repository on GitHub
         """Dump a chapter using the chapter details API - Enhanced with Playwright for JavaScript rendering"""
         chapter_name_raw = chapter_info.get('name', f'Chapter_{chapter_idx}')
         chapter_name_clean = re.sub(r'^Modul\s+\d+\s*\|\s*', '', chapter_name_raw)
+        if self.download_chapters and chapter_idx not in self.download_chapters:
+            color_print(f"    [*] Skipping chapter {chapter_idx} (not in --chapters)", Colors.DIM)
+            return
         chapter_folder = f"{chapter_idx}. {chapter_name_clean}"
         chapter_folder = sanitize_name(chapter_folder)
         chapter_dir = course_dir / chapter_folder
@@ -1547,6 +1597,12 @@ If you found this tool useful, please consider starring the repository on GitHub
             lesson_name = sanitize_name(lesson_name)
 
             post_id = post.get('id')
+            if self.download_lessons and post_idx not in self.download_lessons:
+                tqdm.write(f"        [*] Skipping lesson {post_idx} (not in --lessons)")
+                continue
+            if self.download_lesson_ids and post_id not in self.download_lesson_ids:
+                tqdm.write(f"        [*] Skipping lesson {post_idx} (id not in --lesson-ids)")
+                continue
             chapter_id = chapter_info.get('id')
             if post_idx == 1:
                 self.debug_video_structure(post, post_idx, lesson_name)
@@ -1805,12 +1861,20 @@ If you found this tool useful, please consider starring the repository on GitHub
         color_print(f"  [+] Total duration: {self.format_time(total_duration)}", Colors.CYAN)
         sorted_chapters = sorted(chapters.items(), key=lambda x: x[1].get('priority', 999))
         total_lessons_to_download = 0
-        for chapter_id, chapter_info in sorted_chapters:
+        for idx, (chapter_id, chapter_info) in enumerate(sorted_chapters, 1):
+            if self.download_chapters and idx not in self.download_chapters:
+                continue
             if self.download_until_limit or chapter_info.get('numberOfActivePosts', 0) <= self.chapter_limit:
-                total_lessons_to_download += min(chapter_info.get('numberOfActivePosts', 0), self.chapter_limit)
+                n = min(chapter_info.get('numberOfActivePosts', 0), self.chapter_limit)
+                if self.download_lessons:
+                    n = len([i for i in range(1, n + 1) if i in self.download_lessons])
+                total_lessons_to_download += n
         progress.pbar = tqdm(total=total_lessons_to_download, desc="Overall Progress", unit="lesson", position=0, leave=True)
         
         for idx, (chapter_id, chapter_info) in enumerate(sorted_chapters, 1):
+            if self.download_chapters and idx not in self.download_chapters:
+                tqdm.write(f"\n  [*] Skipping chapter {idx} (not in --chapters)")
+                continue
             try:
                 num_posts = chapter_info.get('numberOfActivePosts', 0)
                 if num_posts > self.chapter_limit and not self.download_until_limit:
@@ -1818,13 +1882,13 @@ If you found this tool useful, please consider starring the repository on GitHub
                     continue
                 self.dump_chapter(course_info['id'], chapter_info, course_dir, idx)
                 lessons_downloaded = min(num_posts, self.chapter_limit) if self.download_until_limit else num_posts
+                if self.download_lessons:
+                    lessons_downloaded = len([i for i in range(1, lessons_downloaded + 1) if i in self.download_lessons])
                 progress.pbar.update(lessons_downloaded)
-                
             except Exception as e:
                 tqdm.write(f"  [!] Error dumping chapter: {e}")
                 import traceback
                 traceback.print_exc()
-            
             time.sleep(self.config.get("chapter_delay", 1))
         
         progress.pbar.close()
@@ -1870,6 +1934,11 @@ def main():
     parser.add_argument('--no-playwright', action='store_true', help='Disable Playwright (use only simple HTTP requests)')
     parser.add_argument('--headless', action='store_true', help='Run Playwright in headless mode (no browser window)')
     parser.add_argument('--no-headless', action='store_true', help='Run Playwright with visible browser window')
+    parser.add_argument('--chapters', help='Comma-separated chapter indices to download (e.g. 1,3,5)')
+    parser.add_argument('--lessons', help='Comma-separated lesson indices to download in each chapter (e.g. 1,2,5)')
+    parser.add_argument('--lesson-ids', help='Comma-separated lesson IDs to download')
+    parser.add_argument('--limit-rate', help='Download speed limit (e.g. 5M, 500K)')
+    parser.add_argument('--no-resume', action='store_true', help='Disable resume, always start fresh')
     
     args = parser.parse_args()
     config = {}
@@ -1880,6 +1949,16 @@ def main():
         except:
             pass
     config['debug'] = args.debug
+    if args.chapters:
+        config['download_chapters'] = [int(x.strip()) for x in args.chapters.split(',') if x.strip()]
+    if args.lessons:
+        config['download_lessons'] = [int(x.strip()) for x in args.lessons.split(',') if x.strip()]
+    if args.lesson_ids:
+        config['download_lesson_ids'] = [x.strip() for x in args.lesson_ids.split(',') if x.strip()]
+    if args.limit_rate:
+        config['rate_limit'] = args.limit_rate
+    if args.no_resume:
+        config['resume_downloads'] = False
     if args.no_playwright:
         config['use_playwright'] = False
     if args.headless:
