@@ -538,6 +538,24 @@ class MemberspotDumper:
             self.playwright_initialized = False
             return None
 
+    def extract_hls_from_html(self, html: str) -> Optional[str]:
+        """Extract HLS m3u8 URL from rendered lesson HTML"""
+        if not html:
+            return None
+
+        soup = BeautifulSoup(html, 'html.parser')
+
+        for source in soup.find_all('source'):
+            src = source.get('src', '')
+            if '.m3u8' in src:
+                return src
+
+        match = re.search(r'https?://[^\s"\'<>]+\.m3u8[^\s"\'<>]*', html)
+        if match:
+            return match.group(0)
+
+        return None
+
     def debug_print(self, msg, color=Colors.DIM):
         if self.debug:
             color_print(msg, color)
@@ -676,9 +694,12 @@ class MemberspotDumper:
             ytdlp,
             '-N', str(self.config.get("ytdlp_threads", 4)),
             '-o', str(temp_output),
+            '--add-header', f'Referer: {self.base_url}/',
+            '--add-header', f'Origin: {self.base_url}',
             '--retries', str(self.config.get("ytdlp_retries", 10)),
             '--fragment-retries', str(self.config.get("ytdlp_fragment_retries", 10)),
             '--skip-unavailable-fragments',
+            '--downloader', 'ffmpeg',
             '--concurrent-fragments', '5',
             '--geo-bypass',
             '--quiet',
@@ -1507,24 +1528,24 @@ If you found this tool useful, please consider starring the repository on GitHub
             else:
                 color_print(f"\n  [!] Chapter '{chapter_name_clean}' has {num_lessons} lessons - Downloading first {self.chapter_limit} only", Colors.YELLOW)
                 active_posts = active_posts[:self.chapter_limit]
-        
+
         if not active_posts:
             color_print(f"    [!] No active posts found", Colors.RED)
             return
-        
+
         color_print(f"\n  [*] Chapter: {chapter_folder}", Colors.BLUE, bold=True)
         color_print(f"      Lessons: {len(active_posts)}/{num_lessons}", Colors.CYAN)
-        
+
         desc = chapter_info.get('description', 'No description')[:100]
         if desc:
             color_print(f"      Description: {desc}", Colors.DIM)
         progress.update(chapter=chapter_folder[:50])
-        
+
         for post_idx, post in enumerate(active_posts, 1):
             lesson_name_raw = post.get('name', f'Lesson_{post_idx}')
             lesson_name = sanitize_name(lesson_name_raw)
             lesson_name = sanitize_name(lesson_name)
-            
+
             post_id = post.get('id')
             chapter_id = chapter_info.get('id')
             if post_idx == 1:
@@ -1541,7 +1562,7 @@ If you found this tool useful, please consider starring the repository on GitHub
                     api_data = self.get_lesson_details_api_v2(course_id, chapter_id, post_id)
                 if not api_data:
                     api_data = self.get_lesson_details_api_v2(course_id, chapter_id, post_id)
-                
+
             if api_data:
                 description_text = api_data.get('description') or api_data.get('content')
                 if description_text:
@@ -1582,14 +1603,14 @@ If you found this tool useful, please consider starring the repository on GitHub
                                 attachment_filename = f"{post_idx}. {clean_name}"
                             else:
                                 attachment_filename = f"{post_idx}. {clean_name}{ext}"
-                            
+
                             attachment_path = chapter_dir / attachment_filename
-                 
+
                             if attachment_path.exists() and attachment_path.stat().st_size > 1000:
                                 size_mb = attachment_path.stat().st_size / (1024 * 1024)
                                 tqdm.write(f"        [✓] Already downloaded: {attachment_path.name} ({size_mb:.2f} MB)")
                                 continue
-                            
+
                             tqdm.write(f"        [*] Downloading: {attachment_filename}")
                             self.download_file_with_retry(download_url, attachment_path)
                         else:
@@ -1599,6 +1620,8 @@ If you found this tool useful, please consider starring the repository on GitHub
                                 with open(link_path, 'w', encoding='utf-8') as f:
                                     f.write(f"[InternetShortcut]\nURL={download_url}\n")
                                 tqdm.write(f"        [🔗] Saved link: {link_filename}")
+
+            html_content = None
             if not api_data and post_id and course_id and chapter_id:
                 tqdm.write(f"        [*] Using Playwright to fetch rendered content...")
                 html_content = self.get_lesson_page_html_playwright(post_id, course_id, chapter_id)
@@ -1621,16 +1644,28 @@ If you found this tool useful, please consider starring the repository on GitHub
                             f.write(f"{'─'*30}\n\n")
                             f.write(post['description'])
                         tqdm.write(f"        Description saved (API fallback): {description_filename}")
+
             if post.get('content'):
                 content_filename = f"{post_idx}. {lesson_name}_content.html"
                 content_path = chapter_dir / content_filename
                 with open(content_path, 'w', encoding='utf-8') as f:
                     f.write(f"<h1>{lesson_name_raw}</h1>\n")
                     f.write(post['content'])
+
             video_info = post.get('video')
             video_downloaded = False
-            
+
+            # Fetch rendered HTML if we have a video and haven't fetched it yet
+            if video_info and not html_content and post_id and course_id and chapter_id:
+                tqdm.write(f"        [*] Fetching rendered HTML for video URL...")
+                html_content = self.get_lesson_page_html_playwright(post_id, course_id, chapter_id)
+
+            # Always attempt video download when video_info exists
             if video_info:
+                hls_from_html = self.extract_hls_from_html(html_content) if html_content else None
+                if hls_from_html:
+                    tqdm.write(f"        [*] Using HLS URL from rendered HTML: {hls_from_html[:100]}...")
+                    video_info['hlsSrc'] = hls_from_html
                 video_downloaded = self.download_video_with_retry(video_info, video_path, post_idx, lesson_name)
                 if not video_downloaded and post.get('content'):
                     tqdm.write(f"        [*] Video download failed, trying to extract from content...")
@@ -1669,6 +1704,7 @@ If you found this tool useful, please consider starring the repository on GitHub
                             'url': video_urls[0]
                         }
                         video_downloaded = self.download_video_with_retry(fallback_video_info, video_path, post_idx, lesson_name)
+
             if not video_downloaded:
                 post_str = json.dumps(post, default=str)
                 m3u8_urls = re.findall(r'https?://[^\s"\']+\.m3u8[^\s"\']*', post_str)
@@ -1682,9 +1718,9 @@ If you found this tool useful, please consider starring the repository on GitHub
                         tqdm.write(f"        [*] Found Vimeo video in post data: {vimeo_urls[0]}...")
                         fallback_video_info = {'link': f'https://vimeo.com/{vimeo_urls[0]}', 'isExternal': True}
                         self.download_video_with_retry(fallback_video_info, video_path, post_idx, lesson_name)
-                        
+
             time.sleep(self.config.get("download_delay", 0.3))
-        
+
     def list_courses(self):
         """List all courses with their statistics"""
         courses = self.get_courses()
