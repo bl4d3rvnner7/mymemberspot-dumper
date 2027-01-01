@@ -1,9 +1,9 @@
 {
   "api_base": "https://client-api.memberspot.de",
   "firebase_api_key": "AIzaSyBsOSvyKi9LaUCQQSdFR3e3G_HEJanqDZ0",
-  "tenant_id": "s-Dzu60BcyBoIQcwd-7cjyl",
-  "school_id": "Dzu60BcyBoIQcwd6vKxV",
-  "base_url": "https://geldhelden.mymemberspot.de",
+  "tenant_id": "s-AsybHOPjie7JMLK-1lin9",
+  "school_id": "AsybHOPjie7JMLKmHbmQ",
+  "base_url": "https://ki-business-masterclass.mymemberspot.de",
   "app_version": "2026-04-02-2110/server-client-frontend",
   "app": "client",
   "ytdlp_threads": 6,
@@ -16,5 +16,10 @@
   "retry_delay": 5,
   "ytdlp_retries": 10,
   "ytdlp_fragment_retries": 10,
+  "rate_limit": "",
+  "resume_downloads": true,
+  "download_chapters": [],
+  "download_lessons": [],
+  "download_lesson_ids": [],
   "debug": false
 }
