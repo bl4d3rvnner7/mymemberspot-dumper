@@ -1,3 +1,4 @@
+
 ![Python](https://img.shields.io/badge/Python-3.x-3776AB?style=for-the-badge&logo=python&logoColor=blue)
 ![Code Style: Black](https://img.shields.io/badge/Code%20Style-Black-black?style=for-the-badge)
 ![Dependencies](https://img.shields.io/badge/Dependencies-yt--dlp%20%7C%20requests%20%7C%20brotli%20%7C%20bs4%20%7C%20playwright-blue?style=for-the-badge)
@@ -12,7 +13,7 @@
 
 ---
 
-# 🎓 MyMemberspot Course Dumper [BETA]
+# 🎓 MyMemberspot Course Dumper
 
 **Backup all your courses, videos, PDFs, and learning materials from any mymemberspot.de platform — all in one tool.**  
 Supports **all course formats**, **video lessons**, **PDF attachments**, **chapter structures**, and **full metadata preservation**.  
@@ -39,9 +40,11 @@ Perfect for offline learning, archiving, or personal backup.
   - [Limit Download Speed](#limit-download-speed)
   - [Disable Resume (always start fresh)](#disable-resume-always-start-fresh)
   - [List Courses Without Downloading](#list-courses-without-downloading)
+  - [Retry Access-Denied Chapters](#retry-access-denied-chapters)
 - [📁 Output Overview](#-output-overview)
   - [Folder Structure](#folder-structure)
   - [Text File Format](#text-file-format)
+  - [Access-Denied Manifest](#access-denied-manifest)
   - [Console Output Example](#console-output-example)
 - [⚙️ Configuration](#️-configuration)
   - [Configuration Options](#configuration-options)
@@ -75,18 +78,20 @@ Perfect for offline learning, archiving, or personal backup.
 - **Improved Error Handling** - Better 403 response handling with fallback mechanisms
 - **Progress Tracking** - Real-time progress bars for downloads
 - **Chapter Limits** - Configurable limits to avoid downloading huge chapters
-- **Resume Capability** - Skips already-downloaded files automatically; resumes interrupted video downloads via `.part` temp files + yt-dlp `--continue`; resumes attachments via HTTP `Range`
+- **Resume Capability** - Skips already-downloaded files automatically; resumes interrupted video downloads via `.part.mp4` temp files + yt-dlp `--continue`; resumes attachments via HTTP `Range`
 - **Metadata Preservation** - Saves video descriptions and content as separate files
 - **Auto Authentication** - Login via email/password with Firebase Auth
+- **Auto Token Refresh** - Re-authenticates automatically on `401 Unauthorized` (Firebase ID tokens expire after 1 hour)
 - **Clean Organization** - Preserves chapters, modules, and lesson hierarchy
 - **Video Download** - Downloads HLS streams (.m3u8) using yt-dlp
-- **Attachment Support** - Downloads all PDFs and file attachments
+- **Attachment Support** - Downloads all PDFs and file attachments (name-based file detection, works even when URLs have no extension)
 - **Colored Output** - Beautiful terminal output with progress indicators
 - **Configurable** - Easy configuration via JSON file
 - **Multi-threaded** - Fast parallel downloads with yt-dlp
 - **Chapter / Lesson Filtering** - Download only specific chapters (`--chapters`), lessons (`--lessons`), or lesson IDs (`--lesson-ids`)
 - **Download Speed Limiting** - Throttle downloads via `--limit-rate` (yt-dlp)
 - **Playwright Rendering** - Extracts valid HLS tokens from the rendered `<source>` tag (Bunny CDN tokens are path-bound, so the API's `previewImg` token cannot be reused for `hls.m3u8`)
+- **Access-Denied Tracking** - Chapters that return `CHAPTER_ACCESS_DENIED` are recorded in `.access_denied.json`; retry them later with `--retry-access-denied` once access is granted
 
 ---
 
@@ -128,6 +133,7 @@ cd mymemberspot-dumper
 
 # Install dependencies
 pip install -r requirements.txt
+playwright install chromium
 
 # Run the tool (first run creates config.json)
 python3 dumper.py --email your@email.com --password yourpassword
@@ -141,9 +147,10 @@ python3 dumper.py --email your@email.com --password yourpassword
 - [x] Add option to download only specific chapters
 - [x] Add option to download only specific lessons
 - [x] Add progress bar for overall course download
-- [ ] Implement token auto-refresh on 403 errors
+- [x] Implement token auto-refresh on 401/403 errors
 - [x] Add option to skip already downloaded files (resume support)
 - [x] Implement download speed limiting option
+- [x] Track and retry `CHAPTER_ACCESS_DENIED` chapters
 - [ ] Add GUI interface option
 - [ ] Support for batch processing multiple accounts
 
@@ -204,9 +211,20 @@ python3 dumper.py -e your@email.com -p yourpassword --no-resume
 ```
 
 ### List Courses Without Downloading
+
 ```bash
 python3 dumper.py -e your@email.com -p yourpassword --list
 ```
+
+### Retry Access-Denied Chapters
+
+If a chapter returns `CHAPTER_ACCESS_DENIED` (the account doesn't have permission), it's recorded in `.access_denied.json` inside the course folder. After the course provider grants access, retry **only** those chapters:
+
+```bash
+python3 dumper.py -e your@email.com -p yourpassword --retry-access-denied
+```
+
+On success, the chapter is removed from `.access_denied.json` automatically. If still denied, the manifest timestamp is updated.
 
 ---
 
@@ -223,6 +241,7 @@ This tool automatically generates:
 | `├── Description.txt`                        | Course name, description & cleaned content           |
 | `├── credits.txt`                            | Tool attribution & GitHub link                       |
 | `├── README.md`                              | Course overview with description & metadata          |
+| `├── .access_denied.json`                    | Manifest of chapters with `CHAPTER_ACCESS_DENIED`   |
 | `├── 01_Chapter Name/`                       | Chapter folder with numbered prefix                  |
 | `│   ├── chapter_thumbnail.jpg`              | Chapter cover image                                  |
 | `│   ├── Description.txt`                    | Chapter description & metadata                       |
@@ -251,6 +270,28 @@ Was ist deine Herzensvision? In dieser Lektion lernst du,
 wie du deine langfristigen Ziele definierst und visualisierst.
 ```
 
+### Access-Denied Manifest
+
+When a chapter returns `CHAPTER_ACCESS_DENIED`, it's recorded in `.access_denied.json`:
+
+```json
+{
+  "chapters": [
+    {
+      "chapter_idx": 9,
+      "chapter_id": "n9xJGHVkSUONKdai9PVy",
+      "chapter_name": "Modul 9 | ...",
+      "lesson_count": 5,
+      "error_key": "CHAPTER_ACCESS_DENIED",
+      "error_message": "No rights to view this chapter",
+      "recorded_at": "2027-01-02T12:34:56.789012"
+    }
+  ]
+}
+```
+
+Use `--retry-access-denied` to retry only these chapters after access is granted. Successful chapters are automatically removed from the manifest.
+
 ### Console Output Example
 
 ```
@@ -268,8 +309,11 @@ wie du deine langfristigen Ziele definierst und visualisierst.
 
     [*] Lesson 1: Herzlich Willkommen - Deine erste Woche!
         Description saved from API: 1. Herzlich Willkommen - Deine erste Woche!.txt
-        [*] Downloading video: 1. Herzlich Willkommen - Deine erste Woche!
-        [+] Done: 1. Herzlich Willkommen - Deine erste Woche!.mp4 (15.23 MB)
+        [*] Downloading...
+        [+] Done: 1. Herzlich Willkommen - Deine erste Woche!.mp4 (15.23 MB) in 6.2s
+
+  [*] Chapter: 09_... (locked)
+      [i] Recorded access-denied chapter in .access_denied.json
 ```
 
 ---
@@ -302,6 +346,7 @@ The tool creates a `config.json` file on first run with the following structure:
   "download_chapters": [],
   "download_lessons": [],
   "download_lesson_ids": [],
+  "retry_access_denied": false,
   "debug": false
 }
 ```
@@ -327,11 +372,12 @@ The tool creates a `config.json` file on first run with the following structure:
 | `retry_delay` | Delay between retry attempts (seconds) | `5` |
 | `ytdlp_retries` | Number of retries for yt-dlp video download | `10` |
 | `ytdlp_fragment_retries` | Number of retries for HLS fragment downloads | `10` |
-| `rate_limit` | Download speed limit for yt-dlp (e.g. `5M`, `500K`, `""` = unlimited) | `""` | 
-| `resume_downloads` | Enable resume of interrupted downloads | `true` | 
-| `download_chapters` | List of chapter indices to download (empty = all) | `[]` | 
-| `download_lessons` | List of lesson indices per chapter (empty = all) | `[]` | 
-| `download_lesson_ids` | List of specific lesson IDs to download | `[]` | 
+| `rate_limit` | Download speed limit for yt-dlp (e.g. `5M`, `500K`, `""` = unlimited) | `""` |
+| `resume_downloads` | Enable resume of interrupted downloads | `true` |
+| `download_chapters` | List of chapter indices to download (empty = all) | `[]` |
+| `download_lessons` | List of lesson indices per chapter (empty = all) | `[]` |
+| `download_lesson_ids` | List of specific lesson IDs to download | `[]` |
+| `retry_access_denied` | Only retry chapters marked `CHAPTER_ACCESS_DENIED` in the manifest | `false` |
 | `debug` | Enable debug output with detailed logging | `false` |
 
 ---
@@ -496,11 +542,13 @@ This script:
 5. **For each lesson**, renders the page via Playwright (headless Chromium) to extract the **valid HLS token** from the `<source>` tag
    - ⚠️ The API's `video.previewImg` token is **path-bound** (valid only for `preview.jpg`), so it cannot be reused for `hls.m3u8` — the rendered HTML is the only source of a working token
 6. **Downloads videos** via yt-dlp with `--downloader ffmpeg`, `--continue`, `Referer`/`Origin` headers (satisfies Bunny CDN hotlink protection), and optional `--limit-rate`
-7. **Resumes partial downloads** using deterministic `.part` temp files (videos) and HTTP `Range` headers (attachments)
-8. **Saves descriptions** as formatted text files
-9. **Downloads attachments** (PDFs, files) from each lesson
-10. **Preserves chapter numbers** and lesson numbers in filenames
-11. **Creates README.md** with course overview and progress
+7. **Resumes partial downloads** using deterministic `.part.mp4` temp files (videos) and HTTP `Range` headers (attachments)
+8. **Auto-refreshes auth** when any API call returns `401 Unauthorized` (Firebase ID tokens expire after 1 hour)
+9. **Saves descriptions** as formatted text files
+10. **Downloads attachments** (PDFs, files) from each lesson — file detection is based on the **attachment name** (not just the URL), since signed CDN URLs often have no `.pdf` suffix
+11. **Records access-denied chapters** in `.access_denied.json` when the API returns `CHAPTER_ACCESS_DENIED`
+12. **Preserves chapter numbers** and lesson numbers in filenames
+13. **Creates README.md** with course overview and progress
 
 Everything is handled inside `dumper.py` with color-coded terminal output.
 
@@ -520,6 +568,9 @@ Everything is handled inside `dumper.py` with color-coded terminal output.
 | Playwright browser not found   | Run `playwright install chromium`            |
 | Content not loading            | Try `--no-headless` to see the browser; check `debug` logs |
 | Attachments report failure     | Fixed in current code — resume + size-check after `with` block |
+| 401 Unauthorized mid-run       | Auto-refresh added — re-logs in and retries the failed request |
+| `CHAPTER_ACCESS_DENIED` (400)  | Account doesn't have permission. Recorded in `.access_denied.json` — retry later with `--retry-access-denied` |
+| `.tmp_*.part.mp4` files left   | These are partial downloads. Resume-enabled runs will continue them; `--no-resume` deletes on failure |
 
 ### Getting Your Config Values (Recap)
 
@@ -538,7 +589,6 @@ Pull requests are always welcome.
 
 You can help with:
 
-- Token auto-refresh on 403 errors
 - GUI interface
 - Batch processing for multiple accounts
 - Support for more memberspot platforms
@@ -562,7 +612,6 @@ MIT License - see LICENSE file
 
 If you like this project, consider leaving a **star** ⭐ on GitHub.
 It motivates further updates and improvements.
-
 
 ---
 
