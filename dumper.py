@@ -182,6 +182,8 @@ class MemberspotDumper:
         self.download_lessons = set(self.config.get("download_lessons", []) or [])
         self.download_lesson_ids = set(self.config.get("download_lesson_ids", []) or [])
 
+        self.retry_access_denied = self.config.get("retry_access_denied", False)
+
         self.max_retries = self.config.get("max_retries", 3)
         self.retry_delay = self.config.get("retry_delay", 5)
         
@@ -241,7 +243,13 @@ class MemberspotDumper:
             "use_playwright": True,
             "playwright_headless": True,
             "playwright_timeout": 10000,
-            "playwright_wait_for": "appc-post-content"
+            "playwright_wait_for": "appc-post-content",
+            "rate_limit": "",
+            "resume_downloads": True,
+            "download_chapters": [],
+            "download_lessons": [],
+            "download_lesson_ids": [],
+            "retry_access_denied": False,
         }
         
         if os.path.exists(config_path):
@@ -260,7 +268,7 @@ class MemberspotDumper:
             color_print(f"[*] Please edit {config_path} if needed", Colors.YELLOW)
         
         return default_config
-    
+
     def login(self, email: str, password: str):
         """Login and get token"""
         color_print(f"[*] Logging in as {email}...", Colors.CYAN)
@@ -291,16 +299,27 @@ class MemberspotDumper:
         
         color_print(f"[+] Login successful!", Colors.GREEN, bold=True)
         return True
+
+    def refresh_auth(self):
+        """Re-authenticate when token expires"""
+        if self.email and self.password:
+            return self.login(self.email, self.password)
+        return False
     
     def get_courses(self) -> List[Dict]:
         """Get all courses from user info"""
         url = f"{self.api_base}/school-users/user-v2/{self.school_id}"
         response = requests.get(url, headers=self.api_headers)
-        
+
+        if response.status_code == 401:
+            color_print(f"    [!] Auth token expired, re-logging in...", Colors.YELLOW)
+            if self.refresh_auth():
+                response = requests.get(url, headers=self.api_headers)
+
         if response.status_code != 200:
             color_print(f"[-] Failed to get user info: {response.status_code}", Colors.RED)
             return []
-        
+
         user_info = response.json()
         color_print(f"[+] User: {user_info.get('firstname')} {user_info.get('name')}", Colors.GREEN)
         
@@ -321,18 +340,46 @@ class MemberspotDumper:
         
         if response.status_code == 200:
             return response.json()
+        if response.status_code == 401:
+            color_print(f"    [!] Auth token expired, re-logging in...", Colors.YELLOW)
+            if self.refresh_auth():
+                response = requests.get(url, headers=self.api_headers)
+                if response.status_code == 200:
+                    return response.json()
         return None
     
     def get_chapter_details(self, course_id: str, chapter_id: str) -> Dict:
-        """Get chapter details with all posts (videos, files, etc.)"""
         url = f"{self.api_base}/user-course/chapter/{self.school_id}/{course_id}/{chapter_id}"
         response = requests.get(url, headers=self.api_headers)
-        
+
         if response.status_code == 200:
             return response.json()
-        color_print(f"    [!] Failed to get chapter {chapter_id}: {response.status_code}", Colors.RED)
+        if response.status_code == 401:
+            color_print(f"    [!] Auth token expired, re-logging in...", Colors.YELLOW)
+            if self.refresh_auth():
+                response = requests.get(url, headers=self.api_headers)
+                if response.status_code == 200:
+                    return response.json()
+
+        error_key = None
+        error_message = None
+        try:
+            err = response.json()
+            error_key = err.get('errorKey')
+            error_message = err.get('message')
+        except:
+            error_message = response.text[:200]
+
+        color_print(f"    [!] Failed to get chapter {chapter_id}: {response.status_code} — {error_message}", Colors.RED)
+
+        self._last_chapter_error = {
+            'chapter_id': chapter_id,
+            'status': response.status_code,
+            'error_key': error_key,
+            'error_message': error_message,
+        }
         return None
-    
+                
     def init_playwright(self):
         """Initialize Playwright browser with persistent session"""
         if self.playwright_initialized:
@@ -695,7 +742,7 @@ class MemberspotDumper:
             return False
 
         if self.resume_downloads:
-            temp_output = output_path.parent / f".tmp_{output_path.stem}.mp4.part"
+            temp_output = output_path.parent / f".tmp_{output_path.stem}.part.mp4"
         else:
             temp_output = output_path.parent / f".tmp_{uuid.uuid4().hex}.mp4"
 
@@ -779,7 +826,7 @@ class MemberspotDumper:
 
         finally:
             if temp_output.exists():
-                if self.resume_downloads and temp_output.name.endswith('.part'):
+                if self.resume_downloads and '.part.mp4' in temp_output.name:
                     pass
                 else:
                     try:
@@ -822,7 +869,7 @@ class MemberspotDumper:
             )
 
             if self.resume_downloads:
-                temp_output = output_path.parent / f".tmp_{output_path.stem}.mp4.part"
+                temp_output = output_path.parent / f".tmp_{output_path.stem}.part.mp4"
             else:
                 temp_output = output_path.parent / f".tmp_{uuid.uuid4().hex}.mp4"
 
@@ -869,7 +916,7 @@ class MemberspotDumper:
 
             finally:
                 if temp_output.exists():
-                    if self.resume_downloads and temp_output.name.endswith('.part'):
+                    if self.resume_downloads and '.part.mp4' in temp_output.name:
                         pass
                     else:
                         try:
@@ -904,23 +951,7 @@ class MemberspotDumper:
                     'Accept-Encoding': 'gzip, deflate, br',
                     'Connection': 'keep-alive',
                 }
-                
-                try:
-                    head_response = requests.head(url, headers=file_headers, timeout=10)
-                    content_disposition = head_response.headers.get('content-disposition', '')
-                    if content_disposition and 'filename=' in content_disposition:
-                        import urllib.parse
-                        match = re.search(r'filename\*?=([^;]+)', content_disposition)
-                        if match:
-                            filename = match.group(1).strip().strip('"')
-                            if filename.startswith("UTF-8''"):
-                                filename = urllib.parse.unquote(filename[7:])
-                            new_path = output_path.parent / filename
-                            if not new_path.exists():
-                                output_path = new_path
-                except:
-                    pass
-                
+                                
                 existing_size = 0
                 if self.resume_downloads and output_path.exists():
                     existing_size = output_path.stat().st_size
@@ -1053,6 +1084,10 @@ class MemberspotDumper:
             try:
                 self.debug_print(f"        [DEBUG] Trying API: {url}", Colors.DIM)
                 response = requests.get(url, headers=self.api_headers)
+                if response.status_code == 401:
+                    color_print(f"        [!] Auth token expired during lesson API, re-logging in...", Colors.YELLOW)
+                    if self.refresh_auth():
+                        response = requests.get(url, headers=self.api_headers)
                 if response.status_code == 200:
                     data = response.json()
                     if data and (data.get('description') or data.get('content') or data.get('files')):
@@ -1110,82 +1145,48 @@ class MemberspotDumper:
         """Extract attachments from the full HTML page - focused on mspot-file-attachments-list"""
         if not html_content:
             return []
-        
+
+        _KNOWN_EXTS = ('.zip', '.pdf', '.doc', '.docx', '.xls', '.xlsx',
+                       '.ppt', '.pptx', '.mp3', '.mp4', '.json', '.csv')
+
+        def _clean_attachment_name(raw_name: str) -> str:
+            name = raw_name
+            name = re.sub(r'\s*(PDF|ZIP|DOCX|XLSX|PPTX|MP3|MP4|JSON|CSV)\s*[∑√·]?\s*$', '', name, flags=re.IGNORECASE).strip()
+            name = re.sub(r'\s*[\d.]+\s*(GB|MB|KB)\s*$', '', name, flags=re.IGNORECASE).strip()
+            name = re.sub(r'\s*\([\d.]+\s*(GB|MB|KB)\)\s*$', '', name, flags=re.IGNORECASE).strip()
+            return name
+
+        def _is_file_attachment(href: str, name: str) -> bool:
+            if any(href.lower().split('?')[0].endswith(ext) for ext in _KNOWN_EXTS):
+                return True
+            if any(name.lower().rstrip('.').endswith(ext) for ext in _KNOWN_EXTS):
+                return True
+            if 'mspotcdn.de' in href:
+                return True
+            return False
+
+        def _make_attachment(href: str, name: str, size_text: str) -> Dict:
+            is_file = _is_file_attachment(href, name)
+            is_download = is_file or 'download' in href.lower()
+            return {
+                'url': href,
+                'name': name,
+                'is_download': is_download,
+                'size': size_text,
+                'is_file': is_file,
+            }
+
         try:
             soup = BeautifulSoup(html_content, 'html.parser')
             attachments = []
             seen_urls = set()
-            for container in soup.find_all('mspot-file-attachments-list'):
-                for link in container.find_all('a', href=True):
-                    href = link.get('href')
-                    if not href or href in seen_urls:
-                        continue
-                    seen_urls.add(href)
-                    name = link.get_text(strip=True)
-                    if not name:
-                        img = link.find('img')
-                        if img and img.get('alt'):
-                            name = img.get('alt')
-                        else:
-                            name = f"attachment_{len(attachments)+1}"
-                    is_download = link.get('download') is not None or 'files.mspotcdn.de' in href
-                    is_file = any(href.lower().endswith(ext) for ext in ['.zip', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.mp3', '.mp4'])
-                    size_text = ""
-                    size_elem = link.find_parent().find('div', class_=lambda x: x and 'text-text-default' in x) if link.find_parent() else None
-                    if size_elem:
-                        size_text = size_elem.get_text(strip=True)
-                    name = re.sub(r'\s*[\d.]+\s*(GB|MB|KB)\s*$', '', name, flags=re.IGNORECASE).strip()
-                    name = re.sub(r'\s*\([\d.]+\s*(GB|MB|KB)\)\s*$', '', name, flags=re.IGNORECASE).strip()
-                    
-                    attachments.append({
-                        'url': href,
-                        'name': name,
-                        'is_download': is_download or is_file,
-                        'size': size_text,
-                        'is_file': is_file or 'files.mspotcdn.de' in href
-                    })
-                for btn in container.find_all('mspot-download-button'):
-                    link = btn.find('a', href=True)
-                    if not link:
-                        continue
-                        
-                    href = link.get('href')
-                    if not href or href in seen_urls:
-                        continue
-                    seen_urls.add(href)
-                    name = link.get_text(strip=True)
-                    if not name:
-                        img = link.find('img')
-                        if img and img.get('alt'):
-                            name = img.get('alt')
-                        else:
-                            name = f"attachment_{len(attachments)+1}"
-                    
-                    is_download = link.get('download') is not None or 'files.mspotcdn.de' in href
-                    is_file = any(href.lower().endswith(ext) for ext in ['.zip', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.mp3', '.mp4'])
-                    size_text = ""
-                    size_elem = btn.find('div', class_=lambda x: x and 'text-text-default' in x)
-                    if size_elem:
-                        size_text = size_elem.get_text(strip=True)
-                    name = re.sub(r'\s*[\d.]+\s*(GB|MB|KB)\s*$', '', name, flags=re.IGNORECASE).strip()
-                    name = re.sub(r'\s*\([\d.]+\s*(GB|MB|KB)\)\s*$', '', name, flags=re.IGNORECASE).strip()
-                    
-                    attachments.append({
-                        'url': href,
-                        'name': name,
-                        'is_download': is_download or is_file,
-                        'size': size_text,
-                        'is_file': is_file or 'files.mspotcdn.de' in href
-                    })
-            for btn in soup.find_all('mspot-download-button'):
-                link = btn.find('a', href=True)
-                if not link:
-                    continue
-                    
+
+            def _extract_from_link(link, size_elem_parent=None):
                 href = link.get('href')
                 if not href or href in seen_urls:
-                    continue
+                    return
                 seen_urls.add(href)
+
                 name = link.get_text(strip=True)
                 if not name:
                     img = link.find('img')
@@ -1193,104 +1194,124 @@ class MemberspotDumper:
                         name = img.get('alt')
                     else:
                         name = f"attachment_{len(attachments)+1}"
-                
-                is_download = link.get('download') is not None or 'files.mspotcdn.de' in href
-                is_file = any(href.lower().endswith(ext) for ext in ['.zip', '.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.mp3', '.mp4'])
+                name = _clean_attachment_name(name)
+
                 size_text = ""
-                size_elem = btn.find('div', class_=lambda x: x and 'text-text-default' in x)
+                size_elem = None
+                if size_elem_parent is not None:
+                    size_elem = size_elem_parent.find(
+                        'div', class_=lambda x: x and 'text-text-default' in x
+                    )
                 if size_elem:
                     size_text = size_elem.get_text(strip=True)
-                name = re.sub(r'\s*[\d.]+\s*(GB|MB|KB)\s*$', '', name, flags=re.IGNORECASE).strip()
-                name = re.sub(r'\s*\([\d.]+\s*(GB|MB|KB)\)\s*$', '', name, flags=re.IGNORECASE).strip()
-                
-                attachments.append({
-                    'url': href,
-                    'name': name,
-                    'is_download': is_download or is_file,
-                    'size': size_text,
-                    'is_file': is_file or 'files.mspotcdn.de' in href
-                })
-            
+
+                attachments.append(_make_attachment(href, name, size_text))
+
+            # 1. Links inside mspot-file-attachments-list
+            for container in soup.find_all('mspot-file-attachments-list'):
+                for link in container.find_all('a', href=True):
+                    _extract_from_link(link, link.find_parent())
+                for btn in container.find_all('mspot-download-button'):
+                    link = btn.find('a', href=True)
+                    if link:
+                        _extract_from_link(link, btn)
+
+            # 2. Standalone mspot-download-button (outside the list)
+            for btn in soup.find_all('mspot-download-button'):
+                link = btn.find('a', href=True)
+                if link:
+                    _extract_from_link(link, btn)
+
             return attachments
-            
+
         except Exception as e:
             self.debug_print(f"        [!] Error extracting attachments from HTML: {e}", Colors.YELLOW)
             return []
         
-    def download_lesson_attachments(self, post_id: str, chapter_dir: Path, post_idx: int, lesson_name: str, course_id: str = None, chapter_id: str = None):
+
+    def download_lesson_attachments(self, post_id: str, chapter_dir: Path, post_idx: int,
+                                lesson_name: str, course_id: str = None, chapter_id: str = None):
         """Download attachments by fetching the lesson HTML page"""
         html_content = self.get_lesson_page_html_playwright(post_id, course_id, chapter_id)
         if not html_content:
             tqdm.write(f"        [!] Could not fetch lesson page for attachments")
             return
+
         attachments = self.extract_attachments_from_html_page(html_content)
-        
+
         if not attachments:
             tqdm.write(f"        [ℹ] No attachments found on lesson page")
             return
-        
+
         tqdm.write(f"        [*] Found {len(attachments)} attachment(s) on lesson page")
-        
+
+        _KNOWN_EXTS = ('.pdf', '.zip', '.doc', '.docx', '.xls', '.xlsx',
+                       '.ppt', '.pptx', '.mp3', '.mp4', '.json', '.csv')
+
         for attachment in attachments:
             url = attachment['url']
             name = attachment['name']
             is_download = attachment['is_download']
             size_text = attachment.get('size', '')
             is_file = attachment.get('is_file', False)
+
+            # Sanitize the display name
             clean_name = sanitize_name(name)
             clean_name = re.sub(r'\s*Link\s*$', '', clean_name, flags=re.IGNORECASE)
             clean_name = re.sub(r'\s*\(Link\)\s*$', '', clean_name, flags=re.IGNORECASE)
             clean_name = re.sub(r'\s*[\d.]+\s*(GB|MB|KB)\s*$', '', clean_name, flags=re.IGNORECASE)
+            clean_name = re.sub(r'\s*(PDF|ZIP|DOCX|XLSX|PPTX|MP3|MP4|JSON|CSV)\s*[∑√·]?\s*$', '', clean_name, flags=re.IGNORECASE)
             clean_name = clean_name.strip()
-            
+
             if not clean_name:
                 clean_name = f"attachment_{post_idx}_{len(attachments)}"
+
+            # Force-link-type overrides
             if 'docs.google.com' in url:
                 is_download = False
                 is_file = False
             if 'webinar' in url or 'utm_source' in url:
                 is_download = False
                 is_file = False
-            if 'files.mspotcdn.de' in url:
+            if 'mspotcdn.de' in url:
                 is_download = True
                 is_file = True
-            
+
+            # Safety net: if the cleaned name clearly ends in a known extension,
+            # force a file download even if the extractor missed it
+            if any(clean_name.lower().endswith(ext) for ext in _KNOWN_EXTS):
+                is_download = True
+                is_file = True
+
             if is_download and is_file:
+                # Determine extension: URL first, then name fallback
                 ext = ''
                 if '.' in url.split('/')[-1]:
                     ext = '.' + url.split('/')[-1].split('.')[-1].split('?')[0]
-                elif 'files.mspotcdn.de' in url:
-                    parts = url.split('/')
-                    if parts and '.' in parts[-1]:
-                        ext = '.' + parts[-1].split('.')[-1].split('?')[0]
-                    else:
-                        ext = '.bin'
-                if 'zip' in url.lower() or '.zip' in url.lower():
-                    ext = '.zip'
-                elif 'pdf' in url.lower() or '.pdf' in url.lower():
-                    ext = '.pdf'
-                elif 'docx' in url.lower() or '.docx' in url.lower():
-                    ext = '.docx'
-                elif 'mp3' in url.lower() or '.mp3' in url.lower():
-                    ext = '.mp3'
-                elif 'mp4' in url.lower() or '.mp4' in url.lower():
-                    ext = '.mp4'
-                
+                if not ext or ext == '.bin':
+                    for e in _KNOWN_EXTS:
+                        if clean_name.lower().endswith(e):
+                            ext = e
+                            break
                 if not ext:
                     ext = '.bin'
+
                 if clean_name.lower().endswith(ext.lower()):
                     attachment_filename = f"{post_idx}. {clean_name}"
                 else:
                     attachment_filename = f"{post_idx}. {clean_name}{ext}"
-                
+
                 attachment_path = chapter_dir / attachment_filename
+
                 if attachment_path.exists() and attachment_path.stat().st_size > 1000:
                     size_mb = attachment_path.stat().st_size / (1024 * 1024)
                     tqdm.write(f"        [✓] Already downloaded: {attachment_path.name} ({size_mb:.2f} MB)")
                     continue
+
                 tqdm.write(f"        [*] Downloading: {attachment_filename}{' (' + size_text + ')' if size_text else ''}")
                 self.download_file_with_retry(url, attachment_path)
             else:
+                # Save as .url shortcut
                 clean_name = re.sub(r'\s*[\d.]+\s*(GB|MB|KB)\s*$', '', clean_name, flags=re.IGNORECASE)
                 clean_name = re.sub(r'\s*Link\s*$', '', clean_name, flags=re.IGNORECASE)
                 clean_name = clean_name.strip()
@@ -1566,6 +1587,10 @@ If you found this tool useful, please consider starring the repository on GitHub
 
         if not chapter_details:
             color_print(f"    [!] Could not get chapter details", Colors.RED)
+            err = getattr(self, '_last_chapter_error', None)
+            if err and err.get('error_key') == 'CHAPTER_ACCESS_DENIED':
+                self._record_access_denied(course_dir, chapter_info, chapter_idx, err)
+                self._log_access_denied(course_dir, chapter_info, chapter_idx, err)
             return
         self.download_chapter_thumbnail(chapter_info, chapter_dir, chapter_idx)
         self.create_chapter_description_file(chapter_info, chapter_dir, chapter_idx)
@@ -1582,6 +1607,20 @@ If you found this tool useful, please consider starring the repository on GitHub
         if not active_posts:
             color_print(f"    [!] No active posts found", Colors.RED)
             return
+
+        manifest_path = course_dir / ".access_denied.json"
+        if manifest_path.exists():
+            try:
+                with open(manifest_path, 'r', encoding='utf-8') as f:
+                    manifest = json.load(f)
+                before = len(manifest.get('chapters', []))
+                manifest['chapters'] = [c for c in manifest.get('chapters', []) if c.get('chapter_id') != chapter_info.get('id')]
+                if len(manifest['chapters']) < before:
+                    with open(manifest_path, 'w', encoding='utf-8') as f:
+                        json.dump(manifest, f, indent=2, ensure_ascii=False)
+                    tqdm.write(f"        [i] Removed chapter from .access_denied.json (access granted)")
+            except Exception:
+                pass
 
         color_print(f"\n  [*] Chapter: {chapter_folder}", Colors.BLUE, bold=True)
         color_print(f"      Lessons: {len(active_posts)}/{num_lessons}", Colors.CYAN)
@@ -1823,12 +1862,62 @@ If you found this tool useful, please consider starring the repository on GitHub
         color_print(f"Download until limit: {self.download_until_limit}", Colors.YELLOW)
         color_print(f"{'─'*50}\n", Colors.BOLD)
     
+    def _record_access_denied(self, course_dir: Path, chapter_info: Dict, chapter_idx: int, err: Dict):
+        """Append an access-denied chapter to the resume manifest"""
+        manifest_path = course_dir / ".access_denied.json"
+        manifest = {"chapters": []}
+
+        if manifest_path.exists():
+            try:
+                with open(manifest_path, 'r', encoding='utf-8') as f:
+                    manifest = json.load(f)
+            except Exception:
+                pass
+
+        chapter_name = chapter_info.get('name', f'Chapter_{chapter_idx}')
+        entry = {
+            'chapter_idx': chapter_idx,
+            'chapter_id': chapter_info.get('id'),
+            'chapter_name': chapter_name,
+            'lesson_count': chapter_info.get('numberOfActivePosts', 0),
+            'error_key': err.get('error_key'),
+            'error_message': err.get('error_message'),
+            'recorded_at': datetime.now().isoformat(),
+        }
+
+        existing = [c for c in manifest.get('chapters', []) if c.get('chapter_id') == entry['chapter_id']]
+        if existing:
+            existing[0].update(entry)
+        else:
+            manifest.setdefault('chapters', []).append(entry)
+
+        with open(manifest_path, 'w', encoding='utf-8') as f:
+            json.dump(manifest, f, indent=2, ensure_ascii=False)
+
+        tqdm.write(f"        [i] Recorded access-denied chapter in .access_denied.json")
+
+    def _log_access_denied(self, course_dir: Path, chapter_info: Dict, chapter_idx: int, err: Dict):
+        """Append access-denied chapter to a log file"""
+        log_path = course_dir / "access_denied.log"
+        chapter_name = chapter_info.get('name', f'Chapter_{chapter_idx}')
+        line = (
+            f"{datetime.now().isoformat()} | "
+            f"idx={chapter_idx} | "
+            f"id={chapter_info.get('id')} | "
+            f"name={chapter_name} | "
+            f"error={err.get('error_key')} | "
+            f"message={err.get('error_message')}\n"
+        )
+        with open(log_path, 'a', encoding='utf-8') as f:
+            f.write(line)
+        tqdm.write(f"        [i] Logged access-denied chapter to access_denied.log")
+
     def dump_course(self, course_info: Dict, output_dir: str = "downloads"):
         """Dump a complete course"""
         course_title = sanitize_name(course_info.get('name', 'Course'))
         course_dir = Path(output_dir) / course_title
         course_dir.mkdir(parents=True, exist_ok=True)
-        
+
         color_print(f"\n{'─'*35}", Colors.BOLD)
         color_print(f"[+] Course: {course_title}", Colors.GREEN, bold=True)
         color_print(f"[+] ID: {course_info.get('id')}", Colors.DIM)
@@ -1849,17 +1938,44 @@ If you found this tool useful, please consider starring the repository on GitHub
             f.write(f"- **Chapter Limit**: {self.chapter_limit}\n")
             f.write(f"- **Download Until Limit**: {self.download_until_limit}\n")
         chapters = course_info.get('chapters', {})
-        
+
         if not chapters:
             color_print("  [!] No chapters found", Colors.RED)
             return
+
         total_lessons = sum(ch.get('numberOfActivePosts', 0) for ch in chapters.values())
         total_duration = sum(ch.get('videoTime', 0) for ch in chapters.values())
-        
+
         color_print(f"  [+] Chapters: {len(chapters)}", Colors.CYAN)
         color_print(f"  [+] Total lessons: {total_lessons}", Colors.CYAN)
         color_print(f"  [+] Total duration: {self.format_time(total_duration)}", Colors.CYAN)
+
         sorted_chapters = sorted(chapters.items(), key=lambda x: x[1].get('priority', 999))
+
+        # --retry-access-denied: filter to only previously-denied chapters
+        if self.retry_access_denied:
+            manifest_path = course_dir / ".access_denied.json"
+            if manifest_path.exists():
+                try:
+                    with open(manifest_path, 'r', encoding='utf-8') as f:
+                        manifest = json.load(f)
+                    denied_ids = {c['chapter_id'] for c in manifest.get('chapters', [])}
+                    if denied_ids:
+                        sorted_chapters = [
+                            (ch_id, ch_info) for ch_id, ch_info in sorted_chapters
+                            if ch_id in denied_ids
+                        ]
+                        color_print(f"  [*] --retry-access-denied: retrying {len(sorted_chapters)} denied chapter(s)", Colors.YELLOW)
+                    else:
+                        color_print(f"  [*] No access-denied chapters in manifest", Colors.DIM)
+                except Exception as e:
+                    color_print(f"  [!] Could not read manifest: {e}", Colors.RED)
+            else:
+                color_print(f"  [*] No .access_denied.json found — skipping retry", Colors.DIM)
+            if not sorted_chapters:
+                color_print(f"  [*] No denied chapters to retry", Colors.DIM)
+                return
+
         total_lessons_to_download = 0
         for idx, (chapter_id, chapter_info) in enumerate(sorted_chapters, 1):
             if self.download_chapters and idx not in self.download_chapters:
@@ -1870,7 +1986,7 @@ If you found this tool useful, please consider starring the repository on GitHub
                     n = len([i for i in range(1, n + 1) if i in self.download_lessons])
                 total_lessons_to_download += n
         progress.pbar = tqdm(total=total_lessons_to_download, desc="Overall Progress", unit="lesson", position=0, leave=True)
-        
+
         for idx, (chapter_id, chapter_info) in enumerate(sorted_chapters, 1):
             if self.download_chapters and idx not in self.download_chapters:
                 tqdm.write(f"\n  [*] Skipping chapter {idx} (not in --chapters)")
@@ -1890,14 +2006,14 @@ If you found this tool useful, please consider starring the repository on GitHub
                 import traceback
                 traceback.print_exc()
             time.sleep(self.config.get("chapter_delay", 1))
-        
+
         progress.pbar.close()
         progress.pbar = None
         self.close_playwright()
         total_files = sum(1 for _ in course_dir.rglob('*') if _.is_file())
         color_print(f"\n[+] Course dump complete: {course_dir}", Colors.GREEN, bold=True)
         color_print(f"[+] Total files saved: {total_files}", Colors.GREEN)
-    
+
     def dump_all_courses(self, output_dir: str = "downloads"):
         """Dump all courses"""
         courses = self.get_courses()
@@ -1939,6 +2055,7 @@ def main():
     parser.add_argument('--lesson-ids', help='Comma-separated lesson IDs to download')
     parser.add_argument('--limit-rate', help='Download speed limit (e.g. 5M, 500K)')
     parser.add_argument('--no-resume', action='store_true', help='Disable resume, always start fresh')
+    parser.add_argument('--retry-access-denied', action='store_true', help='Only retry chapters marked CHAPTER_ACCESS_DENIED in the manifest')
     
     args = parser.parse_args()
     config = {}
@@ -1965,6 +2082,8 @@ def main():
         config['playwright_headless'] = True
     if args.no_headless:
         config['playwright_headless'] = False
+    config['retry_access_denied'] = args.retry_access_denied
+
     with open(args.config, 'w', encoding='utf-8') as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
     
